@@ -4,15 +4,17 @@
 //
 // Settings sheet (column B):  1 web app URL | 2 player name | 3 scenario (random/base/inflation/cat/both)
 //   4 game id (auto) | 5 token (auto) | 6 round (auto) | 7 status (auto) | 8 new-business discount (player)
-//   9 default premium formula, with {row} for the row number, e.g.  =VLOOKUP(B{row},Pricing!$A$5:$C$34,3,FALSE)
-// Submission sheet: row 1 headers; rows 2..n: A uid | B segment | C previous premium | D NEW PREMIUM (player's formulas)
+// Submission sheet: row 1 headers; rows 2..n are the renewing policies, written by this script:
+//   A uid | B effective_month | C age | D gender | E product | F prior_claims_3yr | G tenure | H previous_premium
+//   I NEW PREMIUM: written by the PLAYER as a formula in I2 (using their own rating tables). The menu item 'Fill premium
+//   formula down' copies it to every row; from round 2 on this script copies it to the new book by itself. Nothing is filled in for them.
 // Reserves sheet: B2:B4 = the player's estimates of ultimate losses for the three policy years named in A2:A4.
-const CFG = { url: 1, name: 2, scenario: 3, gameId: 4, token: 5, round: 6, status: 7, nb: 8, formula: 9 };
+const CFG = { url: 1, name: 2, scenario: 3, gameId: 4, token: 5, round: 6, status: 7, nb: 8 };
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Actuary Game')
     .addItem('Start new game', 'startGame').addItem('Submit this round', 'submitRound')
-    .addItem('Reload this round\'s data', 'reloadRound').addItem('Show leaderboard', 'showLeaderboard').addToUi();
+    .addItem('Fill premium formula (I2) down', 'fillPremiumFormula').addItem('Reload this round\'s data', 'reloadRound').addItem('Show leaderboard', 'showLeaderboard').addToUi();
 }
 
 function setting_(n) { return SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Settings').getRange(n, 2).getValue(); }
@@ -40,24 +42,36 @@ function writeTable_(name, table) {
 }
 
 function writePayload_(res) {
-  const pk = res.pack, names = { policies: 'Policies', offers: 'Offers', claims: 'Claims', book: 'Book', news: 'News', meta: 'Meta' };
+  const pk = res.pack, names = { policies: 'Policies', offers: 'Offers', claims: 'Claims', book: 'Book', market: 'Market', news: 'News', meta: 'Meta' };
   Object.keys(names).forEach((k) => writeTable_(names[k], pk[k]));
-  // Submission sheet: one row per renewing policy; column D gets the player's default premium formula
+  // Submission sheet: one row per renewing policy (columns A-H); column I is the player's own formula
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sub = ss.getSheetByName('Submission') || ss.insertSheet('Submission');
   const n = pk.book.rows.length;
-  sub.getRange(1, 1, 1, 4).setValues([['uid', 'segment', 'previous_premium', 'NEW PREMIUM']]);
-  if (sub.getLastRow() > 1) sub.getRange(2, 1, sub.getLastRow() - 1, 4).clearContent();
+  const f = String(sub.getRange(2, 9).getFormulaR1C1() || '');      // the player's premium formula, relative form
+  const oldRows = Math.max(0, sub.getLastRow() - 1);
+  sub.getRange(1, 1, 1, 9).setValues([pk.book.header.concat(['NEW PREMIUM'])]);
+  if (oldRows > 0) sub.getRange(2, 1, oldRows, 8).clearContent();
+  if (oldRows > n) sub.getRange(n + 2, 9, oldRows - n, 1).clearContent();
   if (n > 0) {
-    const f = String(setting_(CFG.formula) || '');
-    const rows = pk.book.rows.map((r, i) => [r[0], r[6], r[8], f ? f.replace(/\{row\}/g, i + 2) : r[8]]);
-    sub.getRange(2, 1, n, 4).setValues(rows);
+    sub.getRange(2, 1, n, 8).setValues(pk.book.rows);
+    if (f.charAt(0) === '=') sub.getRange(2, 9, n, 1).setFormulaR1C1(f);
   }
   const rs = ss.getSheetByName('Reserves') || ss.insertSheet('Reserves');
   rs.getRange(1, 1, 1, 2).setValues([['policy_year', 'your estimate of ultimate losses']]);
   rs.getRange(2, 1, 3, 1).setValues(res.reserve_years.map((y) => [y]));
   setSetting_(CFG.round, res.round);
   setSetting_(CFG.status, res.status);
+}
+
+// Copies the formula in I2 to every row of the Submission sheet (the sheet does this by itself for rounds 2 onward).
+function fillPremiumFormula() {
+  const sub = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Submission');
+  const n = sub.getLastRow() - 1;
+  const f = String(sub.getRange(2, 9).getFormulaR1C1() || '');
+  if (f.charAt(0) !== '=') { say_('Write your premium formula in cell I2 first.'); return; }
+  if (n > 1) sub.getRange(3, 9, n - 1, 1).setFormulaR1C1(f);
+  say_('Formula copied to ' + n + ' rows. This overwrites any premium you typed over by hand.');
 }
 
 function startGame() {
@@ -76,8 +90,10 @@ function reloadRound() {
 function submitRound() {
   const ss = SpreadsheetApp.getActiveSpreadsheet(), sub = ss.getSheetByName('Submission');
   const n = sub.getLastRow() - 1;
-  const premiums = n > 0 ? sub.getRange(2, 4, n, 1).getValues().map((r) => Number(r[0])) : [];
-  if (premiums.some((v) => !isFinite(v) || v <= 0)) { say_('Every row of NEW PREMIUM must be a positive number.'); return; }
+  const raw = n > 0 ? sub.getRange(2, 9, n, 1).getValues().map((r) => r[0]) : [];
+  if (raw.some((v) => v === '' || v === null)) { say_('Column I (NEW PREMIUM) is empty in some rows. Write your premium formula in I2, then choose Actuary Game > Fill premium formula (I2) down.'); return; }
+  const premiums = raw.map(Number);
+  if (premiums.some((v) => !isFinite(v) || v <= 0)) { say_('Every row of NEW PREMIUM must be a positive number. Check your formula for errors.'); return; }
   const ult = ss.getSheetByName('Reserves').getRange(2, 2, 3, 1).getValues().map((r) => Number(r[0]));
   const res = call_({ action: 'submit', game_id: setting_(CFG.gameId), token: setting_(CFG.token), premiums,
     nb_discount: Number(setting_(CFG.nb) || 0), ultimates: ult });
