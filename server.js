@@ -2,7 +2,7 @@
 // The web app's logic. Pure: takes a `store` (see 11_store_sheets.js / test/memstore.js) and a request object.
 // The engine never leaves the server, and the seed is never sent to the player, so scores cannot be faked:
 // a player can only send decisions, and the server computes everything else by replaying the game.
-const ENGINE_VERSION = '2.0.0';
+const ENGINE_VERSION = '2.1.0';
 const N_GAME_ROUNDS = 6;
 const SCENARIO_CHOICES = ['base', 'inflation', 'cat', 'both'];
 
