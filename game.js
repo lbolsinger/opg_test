@@ -68,14 +68,65 @@ function poissonFromUniform(u, lam, kmax) {
 // Tunable numbers and lookup tables (mirror of actuary/config.py).
 const N_COMPANIES = 6;   // company 0 is the player's slot; companies 1-5 are bots
 const N_CELLS = 30;      // 5 age bands x 2 genders x 3 accident bins; cell = band*6 + gender*3 + acc
-const AGE_LO = [18, 25, 35, 50, 65];
-const AGE_HI = [24, 34, 49, 64, 80];
-const AGE_SHARE = [0.10, 0.20, 0.30, 0.25, 0.15];
-const AGE_REL = [1.55, 1.10, 0.92, 0.85, 1.00];
+const AGE_LO = [16, 25, 35, 50, 65];      // rating bands used by the bot companies (cells); the true risk is smoother than this
+const MIN_AGE = 16, MAX_AGE = 110;      // nobody gets near the cap: the table kills them first
 const GENDER_REL = [1.12, 0.90];
-const MAX_AGE = 80;
 
-function ageBand(age) {
+// True claim frequency by single year of age, relative to the average (straight lines between these points).
+const AGE_CURVE = [[16, 1.95], [18, 1.75], [21, 1.45], [25, 1.15], [30, 1.05], [40, 0.92], [50, 0.85], [60, 0.85], [70, 0.95], [80, 1.15], [90, 1.40], [100, 1.60]];
+function ageRel(age) {
+  if (age <= AGE_CURVE[0][0]) return AGE_CURVE[0][1];
+  for (let k = 1; k < AGE_CURVE.length; k++) {
+    if (age <= AGE_CURVE[k][0]) {
+      const [x0, y0] = AGE_CURVE[k - 1], [x1, y1] = AGE_CURVE[k];
+      return y0 + (y1 - y0) * (age - x0) / (x1 - x0);
+    }
+  }
+  return AGE_CURVE[AGE_CURVE.length - 1][1];
+}
+
+// Deaths: the SOA's Standard Ultimate Life Table (Makeham: force of mortality A + B c^x, the same for everyone).
+const SULT = { A: 0.00022, B: 0.0000027, c: 1.124 };
+function deathProb(age) {         // probability of dying within a year, q_x = 1 - exp(-integral of the force over the year)
+  return 1 - Math.exp(-(SULT.A + SULT.B * Math.pow(SULT.c, age) * (SULT.c - 1) / Math.log(SULT.c)));
+}
+
+// New drivers: mostly 16, some licensed later in life. Weights by age at the start of their first policy year.
+const ENTRY_AGES = (() => {
+  const w = new Array(MAX_AGE + 1).fill(0);
+  w[16] = 0.60; w[17] = 0.10; w[18] = 0.07; w[19] = 0.03;
+  for (let a = 20; a <= 24; a++) w[a] = 0.02;
+  for (let a = 25; a <= 34; a++) w[a] = 0.006;
+  for (let a = 35; a <= 50; a++) w[a] = 0.04 / 16;
+  return w;
+})();
+
+// Drivers who leave for reasons other than death: some move away or stop early, and older drivers give up their licences.
+// (This is the one thing here that is not the life table.) Together with deaths this is what the new drivers replace.
+const QUIT = { base: 0.005, per_year_over_70: 0.012, cap: 0.35 };
+function quitProb(age) { return 1 - (1 - QUIT.base) * (1 - Math.min(QUIT.cap, QUIT.per_year_over_70 * Math.max(0, age - 70))); }
+
+// The age mix of a market that has been fed by those new drivers and thinned by deaths and quitting for a long time.
+// The game starts there, so the mix stays steady: new drivers replace the people who leave, year after year.
+const STATIONARY_AGES = (() => {
+  const pmf = new Array(MAX_AGE + 1).fill(0);
+  for (let a = MIN_AGE; a <= MAX_AGE; a++) {
+    let s = ENTRY_AGES[a];
+    for (let x = a; x <= MAX_AGE && s > 0; x++) { pmf[x] += s; s *= (1 - deathProb(x)) * (1 - quitProb(x)); }
+  }
+  const tot = pmf.reduce((u, v) => u + v, 0);
+  return pmf.map((v) => v / tot);
+})();
+const cdfOf = (pmf) => { let a = 0; return pmf.map((v) => (a += v)); };
+const STATIONARY_CDF = cdfOf(STATIONARY_AGES), ENTRY_CDF = cdfOf(ENTRY_AGES);
+function ageFromCdf(cdf, u) { let k = 0; while (k < cdf.length - 1 && u >= cdf[k]) k++; return k; }
+const STATIONARY_BAND_SHARE = (() => {
+  const s = [0, 0, 0, 0, 0];
+  STATIONARY_AGES.forEach((v, a) => { s[ageBand(a)] += v; });
+  return s;
+})();
+
+function ageBand(age) {      // (hoisted)
   let b = 0;
   for (let i = 1; i < 5; i++) if (age >= AGE_LO[i]) b = i;
   return b;
@@ -92,7 +143,7 @@ function defaultParams() {
     n_dev: 6,
     infl_mean: 0.03, infl_ar: 0.5, infl_sd: 0.012,
     expense: 0.25, capital_pct: 0.25,
-    churn: 0.04, shop_base: 0.15, shop_x: 2.5, n_quotes: 3,
+     shop_base: 0.15, shop_x: 2.5, n_quotes: 3,
     lapse_alpha: -3.0, lapse_loyal: 1.0, lapse_x: 1.0, lapse_y: 1.5,
     beta0: 8.0, rating_gamma: 1.5, rating_mode: 'monotonic',
     profit_lo: -0.15, profit_band_lo: 0.05, profit_band_hi: 0.10, profit_cap: 0.25,
@@ -244,11 +295,11 @@ function priceTable(st, ctx, p) {
 // ===== src/06_population.js =====
 // The policyholders (mirror of actuary/population.py).
 function createPopulation(n, p) {
-  let dot = 0;
-  for (let i = 0; i < 5; i++) dot += AGE_SHARE[i] * AGE_REL[i];
+  let meanRel = 0;
+  STATIONARY_AGES.forEach((v, a) => { meanRel += v * ageRel(a); });
   const pop = {
     n, p,
-    base_freq: p.base_freq / (dot * ((GENDER_REL[0] + GENDER_REL[1]) / 2)),
+    base_freq: p.base_freq / (meanRel * ((GENDER_REL[0] + GENDER_REL[1]) / 2)),
     gender: new Int32Array(n), frailty: new Float64Array(n).fill(1), inc_noise: new Float64Array(n),
     loy_noise: new Float64Array(n), beta_eps: new Float64Array(n),
     age: new Int32Array(n), h0: new Int32Array(n), h1: new Int32Array(n), h2: new Int32Array(n),
@@ -256,43 +307,46 @@ function createPopulation(n, p) {
     entrant: new Uint8Array(n), uid: new Int32Array(n), eff_month: new Int32Array(n), next_uid: 0,
     band: new Int32Array(n), acc: new Int32Array(n), lam: new Float64Array(n), income: new Int32Array(n),
     loyal: new Float64Array(n), beta: new Float64Array(n), cell: new Int32Array(n),
+    deaths: [], new_drivers: [],
   };
   return pop;
 }
 
-function addPeople(pop, idx, rng, bandWeights, tenure0) {
+// initial = the starting market (ages from the steady-state mix, some years with a company, some claim history);
+// otherwise new drivers (entry ages, no history, no tenure). Each person gets a fresh uid.
+function addPeople(pop, idx, rng, initial) {
   const p = pop.p;
   for (let k = 0; k < idx.length; k++) {
     const i = idx[k];
-    const band = rng.choice(bandWeights);
-    pop.age[i] = AGE_LO[band] + Math.floor(rng.random() * (AGE_HI[band] - AGE_LO[band] + 1));
+    pop.age[i] = ageFromCdf(initial ? STATIONARY_CDF : ENTRY_CDF, rng.random());
     pop.gender[i] = rng.int(2);
     pop.frailty[i] = rng.gammaMean1(p.frailty_shape);
     pop.inc_noise[i] = rng.normal();
     pop.loy_noise[i] = 0.8 * rng.normal() - 0.3;
     pop.beta_eps[i] = 0.25 * rng.normal();
-    pop.tenure[i] = tenure0 === null ? rng.int(8) : tenure0;
-    const lam = pop.base_freq * AGE_REL[ageBand(pop.age[i])] * GENDER_REL[pop.gender[i]] * pop.frailty[i];
-    pop.h0[i] = rng.poisson(lam); pop.h1[i] = rng.poisson(lam); pop.h2[i] = rng.poisson(lam);
+    const lam = pop.base_freq * ageRel(pop.age[i]) * GENDER_REL[pop.gender[i]] * pop.frailty[i];
+    const yearsDriving = Math.max(0, pop.age[i] - MIN_AGE);          // the starting market: nobody has more history than years since 16
+    pop.tenure[i] = initial ? Math.min(rng.int(8), yearsDriving) : 0;
+    const draw = (yr) => (initial && yearsDriving >= yr ? rng.poisson(lam) : 0);
+    pop.h0[i] = draw(1); pop.h1[i] = draw(2); pop.h2[i] = draw(3);
     pop.eff_month[i] = rng.choice(p.sales_season);
     pop.uid[i] = pop.next_uid++;
   }
 }
 
-// Everyone gets a year older. People past 80 leave, as do ~churn% of the rest; entrants fill the gaps.
+// Everyone gets a year older. Some die (SULT, by age), some quit (move away / give up the licence); new drivers take each vacated place.
 function ageOneYear(pop, rngLeave, rngNew) {
-  const n = pop.n, leaving = [];
-  const remaining = [0, 0, 0, 0, 0];
-  const isLeaving = new Uint8Array(n);
+  const n = pop.n, leaving = [], isLeaving = new Uint8Array(n);
+  let died = 0;
   for (let i = 0; i < n; i++) {
-    pop.age[i] += 1;
-    if (pop.age[i] > MAX_AGE || rngLeave.random() < pop.p.churn) { isLeaving[i] = 1; leaving.push(i); }
-    else remaining[ageBand(pop.age[i])]++;
+    const dies = rngLeave.random() < deathProb(pop.age[i]);
+    const quits = rngLeave.random() < quitProb(pop.age[i]);
+    if (dies) died++;
+    if (dies || quits || pop.age[i] + 1 > MAX_AGE) { isLeaving[i] = 1; leaving.push(i); } else pop.age[i] += 1;
   }
-  const need = AGE_SHARE.map((s, b) => Math.max(0, s * n - remaining[b]));
-  const tot = need.reduce((a, b) => a + b, 0);
-  addPeople(pop, leaving, rngNew, tot > 0 ? need.map((x) => x / tot) : AGE_SHARE, 0);
+  addPeople(pop, leaving, rngNew, false);
   pop.entrant = isLeaving;
+  pop.deaths.push(died); pop.new_drivers.push(leaving.length);
 }
 
 // Recompute everything that depends on age, claim history and tenure.
@@ -303,7 +357,7 @@ function derivePopulation(pop) {
     pop.band[i] = band;
     const acc = Math.min(2, pop.h0[i] + pop.h1[i] + pop.h2[i]);
     pop.acc[i] = acc;
-    pop.lam[i] = pop.base_freq * AGE_REL[band] * GENDER_REL[pop.gender[i]] * pop.frailty[i];
+    pop.lam[i] = pop.base_freq * ageRel(pop.age[i]) * GENDER_REL[pop.gender[i]] * pop.frailty[i];
     const score = -Math.pow((pop.age[i] - 50) / 30, 2) * 1.5 + (pop.gender[i] === 0 ? 0.1 : 0) + pop.inc_noise[i];
     pop.income[i] = (score >= -1.2) + (score >= -0.5) + (score >= 0.2) + (score >= 0.8);
     pop.loyal[i] = 0.08 * Math.min(pop.tenure[i], 10) + (band >= 3 ? 0.3 : 0) - 0.2 * acc + pop.loy_noise[i];
@@ -413,7 +467,7 @@ class Game {
 
     this.pop = createPopulation(this.N, p);
     const all = []; for (let i = 0; i < this.N; i++) all.push(i);
-    addPeople(this.pop, all, this.rngPop, AGE_SHARE, null);
+    addPeople(this.pop, all, this.rngPop, true);
     this.cos = [LEGACY_IN_HISTORY].concat(BOTS).map((sx, c) => createCompany(sx, this.rngBot, seed, c));
 
     this.prem = zeros2(NC, T); this.ult = zeros2(NC, T); this.pol = zeros2(NC, T); this.nClaimsCo = zeros2(NC, T);
