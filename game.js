@@ -315,7 +315,7 @@ function derivePopulation(pop) {
 // ===== src/07_market.js =====
 // Renewal time (mirror of actuary/market.py): who stays, shops, lapses, and where they go.
 // Returns {lapse, joined} (Uint8Arrays). ownPrice: per-person renewal premium of company 0 (or null).
-function renewMarket(pop, tables, rating, active, betaMult, rng, p, stats, ownPrice) {
+function renewMarket(pop, tables, rating, active, betaMult, rng, p, stats, ownPrice, yearChg) {
   const n = pop.n, activeIds = [];
   for (let c = 0; c < N_COMPANIES; c++) if (active[c]) activeIds.push(c);
   const nActive = activeIds.length;
@@ -341,6 +341,7 @@ function renewMarket(pop, tables, rating, active, betaMult, rng, p, stats, ownPr
     const canMove = inDead ? nActive >= 1 : nActive > 1;
     lap = (lap || inDead) && canMove && existing;
     if (existing && !inDead) {
+      yearChg.new[comp] += priceNow; yearChg.old[comp] += pop.prev_prem[i];     // public: each company's average rate change
       const b = x < -0.05 ? 0 : x < 0 ? 1 : x < 0.05 ? 2 : x < 0.10 ? 3 : x < 0.20 ? 4 : 5;
       stats.n[b]++; if (lap) stats.lapse[b]++;
     }
@@ -423,6 +424,7 @@ class Game {
     this.accN = [0, 0, 0]; this.accClaims = [0, 0, 0];
     this.bandShare = zeros2(T, 5); this.accShare = zeros2(T, 3);
     this.rounds = [];
+    this.rcNew = zeros2(NC, T); this.rcOld = zeros2(NC, T);       // per company and year: renewal premiums charged / premiums paid before
     this.recPolicy = {}; this.recOffer = {}; this.recClaim = {};
 
     const w = p.claim_season;
@@ -485,7 +487,7 @@ class Game {
     if (!this.cos[0].insolvent) for (let i = 0; i < this.N; i++) if (pop.comp[i] === 0 && !pop.entrant[i]) slot.push(i);
     const pick = (arr) => Array.from(slot, (i) => arr[i]);
     return { t: this.t, round: this.roundNo, slot, uid: pick(pop.uid), eff_month: pick(pop.eff_month), age: pick(pop.age),
-      gender: pick(pop.gender), acc: pick(pop.acc), band: pick(pop.band), cell: pick(pop.cell), tenure: pick(pop.tenure),
+      gender: pick(pop.gender), acc: pick(pop.acc), acc_raw: Array.from(slot, (i) => pop.h0[i] + pop.h1[i] + pop.h2[i]), band: pick(pop.band), cell: pick(pop.cell), tenure: pick(pop.tenure),
       prev_premium: pick(pop.prev_prem), reserve_years: [this.t - 3, this.t - 2, this.t - 1] };
   }
   closeRound(sub) {
@@ -539,7 +541,9 @@ class Game {
       const betaMult = Math.exp(5.0 * (this.infl[t - 1] - p.infl_mean));
       const slots0 = [], prev0 = [];
       if (active[0]) for (let i = 0; i < N; i++) if (pop.comp[i] === 0 && !pop.entrant[i]) { slots0.push(i); prev0.push(pop.prev_prem[i]); }
-      const r = renewMarket(pop, tables, rating, active, betaMult, this.rngMkt, p, this.elas, ownPrice);
+      const yc = { new: new Float64Array(NC), old: new Float64Array(NC) };
+      const r = renewMarket(pop, tables, rating, active, betaMult, this.rngMkt, p, this.elas, ownPrice, yc);
+      for (let c = 0; c < NC; c++) { this.rcNew[c][t] = yc.new[c]; this.rcOld[c][t] = yc.old[c]; }
       joined = r.joined;
       this.recOffer[t] = { uid: slots0.map((i) => pop.uid[i]), prev_premium: prev0,
         offered: slots0.map((i) => (ownPrice !== null ? ownPrice[i] : 0)), renewed: slots0.map((i) => 1 - r.lapse[i]) };
@@ -549,7 +553,7 @@ class Game {
     const rngC = makeRng([this.seed, 8, t]);
     const counts = new Int32Array(N);
     for (let i = 0; i < N; i++) counts[i] = poissonFromUniform(rngC.random(), pop.lam[i] * fx.freq_mult[t]);
-    const rec = { uid: [], accident_month: [], report_month: [], pay_month: [], amount: [], case_u: [], band: [], gender: [], acc: [], cell: [] };
+    const rec = { uid: [], accident_month: [], report_month: [], pay_month: [], amount: [], case_u: [], band: [], gender: [], acc: [], cell: [], age: [], acc_raw: [] };
     const sigma = p.sev_sigma, mu = Math.log(p.sev_mean) - sigma * sigma / 2;
     for (let i = 0; i < N; i++) {
       const c = pop.comp[i];
@@ -570,15 +574,15 @@ class Game {
         if (c === 0) {
           rec.uid.push(pop.uid[i]); rec.accident_month.push(acc); rec.report_month.push(rep); rec.pay_month.push(pay);
           rec.amount.push(size); rec.case_u.push(caseU); rec.band.push(pop.band[i]); rec.gender.push(pop.gender[i]);
-          rec.acc.push(pop.acc[i]); rec.cell.push(pop.cell[i]);
+          rec.acc.push(pop.acc[i]); rec.cell.push(pop.cell[i]); rec.age.push(pop.age[i]); rec.acc_raw.push(pop.h0[i] + pop.h1[i] + pop.h2[i]);
         }
       }
     }
     this.recClaim[t] = rec;
-    const mine = { uid: [], eff_month: [], age: [], gender: [], acc: [], band: [], cell: [], tenure: [], premium: [], is_new: [] };
+    const mine = { uid: [], eff_month: [], age: [], gender: [], acc: [], acc_raw: [], band: [], cell: [], tenure: [], premium: [], is_new: [] };
     for (let i = 0; i < N; i++) if (pop.comp[i] === 0) {
       mine.uid.push(pop.uid[i]); mine.eff_month.push(pop.eff_month[i]); mine.age.push(pop.age[i]); mine.gender.push(pop.gender[i]);
-      mine.acc.push(pop.acc[i]); mine.band.push(pop.band[i]); mine.cell.push(pop.cell[i]); mine.tenure.push(pop.tenure[i]);
+      mine.acc.push(pop.acc[i]); mine.acc_raw.push(pop.h0[i] + pop.h1[i] + pop.h2[i]); mine.band.push(pop.band[i]); mine.cell.push(pop.cell[i]); mine.tenure.push(pop.tenure[i]);
       mine.premium.push(pop.prev_prem[i]); mine.is_new.push(joined[i] ? 1 : 0);
     }
     this.recPolicy[t] = mine;
@@ -628,44 +632,99 @@ function simulate(o) {
 }
 
 // ===== src/09_pack.js =====
-// The data pack (mirror of actuary/pack.py), as plain 2-D arrays ready for sheet.getRange().setValues().
-// Valued at the START of the pricing year, so nothing from the future is included.
+// The data pack, as plain 2-D arrays ready for sheet.getRange().setValues(). Valued at the START of the pricing year,
+// so nothing from the future is included. Raw facts only: the player decides how to band and segment them.
+//
+//   policies  one row per policyholder and policy year, from their first year with you to their last. Years they were not
+//             with you (a gap, if they left and came back) are shown with NA for everything only you could know.
+//   claims    each claim reported before the valuation date: dates, paid amount, or a case reserve if unpaid
+//   offers    your past renewal offers: prior premium, new premium, whether they renewed, and the market's average change
+//   market    every company's policies, market share and average renewal rate change by year (no segmentation or relativities)
+//   book      the policies you must price now
 const BASE_YEAR = 2020;
-const BAND_LABEL = ['18-24', '25-34', '35-49', '50-64', '65-80'];
-const ACC_LABEL = ['0', '1', '2+'];
+const PRODUCT = 'Auto';
 const monthLabel = (m) => (BASE_YEAR + Math.floor(m / 12)) + '-' + String(m % 12 + 1).padStart(2, '0');
 const r2 = (x) => Math.round(x * 100) / 100;
+const NA = 'NA';
+const COMPANY_LABEL = ['You', 'Company A', 'Company B', 'Company C', 'Company D', 'Company E'];
 
 function makePack(g, book) {
   const t = book.t, V = 12 * t;
-  const policies = { header: ['uid', 'policy_year', 'effective_month', 'age', 'age_band', 'gender', 'accident_bin', 'segment', 'tenure', 'premium', 'new_business'], rows: [] };
-  for (let y = 0; y < t; y++) {
-    const r = g.recPolicy[y];
-    for (let k = 0; k < r.uid.length; k++) policies.rows.push([r.uid[k], BASE_YEAR + y, r.eff_month[k] + 1, r.age[k], BAND_LABEL[r.band[k]],
-      r.gender[k] === 0 ? 'M' : 'F', ACC_LABEL[r.acc[k]], r.cell[k], r.tenure[k], r2(r.premium[k]), r.is_new[k]]);
-  }
-  const offers = { header: ['uid', 'policy_year', 'previous_premium', 'renewal_premium', 'renewed'], rows: [] };
-  for (let y = 1; y < t; y++) {
-    const r = g.recOffer[y]; if (!r) continue;
-    for (let k = 0; k < r.uid.length; k++) offers.rows.push([r.uid[k], BASE_YEAR + y, r2(r.prev_premium[k]), r2(r.offered[k]), r.renewed[k]]);
-  }
-  const claims = { header: ['claim_id', 'uid', 'policy_year', 'age_band', 'gender', 'accident_bin', 'segment', 'accident_date', 'report_date', 'paid_date', 'paid', 'case_reserve'], rows: [] };
+  const yr = (m) => BASE_YEAR + Math.floor(m / 12), mo = (m) => (m % 12) + 1;
+
+  // ---- claims, and per policyholder-year summaries of them
+  const claims = { header: ['claim_id', 'uid', 'policy_year', 'age', 'gender', 'prior_claims_3yr', 'accident_year', 'accident_month',
+    'report_year', 'report_month', 'paid_year', 'paid_month', 'paid', 'case_reserve'], rows: [] };
+  const sumKey = new Map();            // "year:uid" -> [claims reported, incurred to date]
   let cid = 0;
   for (let y = 0; y < t; y++) {
     const r = g.recClaim[y];
     for (let k = 0; k < r.uid.length; k++) {
       if (r.report_month[k] >= V) continue;
       const paidNow = r.pay_month[k] < V, amt = r.amount[k];
-      claims.rows.push([cid++, r.uid[k], BASE_YEAR + y, BAND_LABEL[r.band[k]], r.gender[k] === 0 ? 'M' : 'F', ACC_LABEL[r.acc[k]], r.cell[k],
-        monthLabel(r.accident_month[k]), monthLabel(r.report_month[k]), paidNow ? monthLabel(r.pay_month[k]) : '',
-        paidNow ? r2(amt) : 0, paidNow ? 0 : r2(amt * (0.8 + 0.4 * r.case_u[k]))]);
+      const caseRes = paidNow ? 0 : r2(amt * (0.8 + 0.4 * r.case_u[k]));
+      claims.rows.push([cid++, r.uid[k], BASE_YEAR + y, r.age[k], r.gender[k] === 0 ? 'M' : 'F', r.acc_raw[k],
+        yr(r.accident_month[k]), mo(r.accident_month[k]), yr(r.report_month[k]), mo(r.report_month[k]),
+        paidNow ? yr(r.pay_month[k]) : '', paidNow ? mo(r.pay_month[k]) : '', paidNow ? r2(amt) : 0, caseRes]);
+      const key = y + ':' + r.uid[k], s = sumKey.get(key) || [0, 0];
+      s[0] += 1; s[1] += (paidNow ? amt : caseRes);
+      sumKey.set(key, s);
     }
   }
-  const bookT = { header: ['uid', 'effective_month', 'age', 'age_band', 'gender', 'accident_bin', 'segment', 'tenure', 'previous_premium'],
-    rows: book.uid.map((u, k) => [u, book.eff_month[k] + 1, book.age[k], BAND_LABEL[book.band[k]], book.gender[k] === 0 ? 'M' : 'F',
-      ACC_LABEL[book.acc[k]], book.cell[k], book.tenure[k], r2(book.prev_premium[k])]) };
+
+  // ---- policyholder history panel
+  const rowsByUid = new Map();
+  for (let y = 0; y < t; y++) {
+    const r = g.recPolicy[y];
+    for (let k = 0; k < r.uid.length; k++) {
+      const s = sumKey.get(y + ':' + r.uid[k]) || [0, 0];
+      const row = [r.uid[k], BASE_YEAR + y, r.eff_month[k] + 1, r.age[k], r.gender[k] === 0 ? 'M' : 'F', PRODUCT, r.acc_raw[k], r.tenure[k],
+        'Y', r2(r.premium[k]), r.is_new[k], s[0], r2(s[1])];
+      if (!rowsByUid.has(r.uid[k])) rowsByUid.set(r.uid[k], []);
+      rowsByUid.get(r.uid[k]).push(row);
+    }
+  }
+  const policies = { header: ['uid', 'policy_year', 'effective_month', 'age', 'gender', 'product', 'prior_claims_3yr', 'tenure', 'with_us',
+    'premium', 'new_business', 'claims_reported', 'incurred_to_date'], rows: [] };
+  rowsByUid.forEach((rows) => {                // rows are in year order; fill years the person was not with us
+    for (let i = 0; i < rows.length; i++) {
+      policies.rows.push(rows[i]);
+      if (i + 1 < rows.length) {
+        for (let y = rows[i][1] + 1; y < rows[i + 1][1]; y++) {
+          policies.rows.push([rows[i][0], y, NA, rows[i][3] + (y - rows[i][1]), rows[i][4], PRODUCT, NA, NA, 'N', NA, NA, NA, NA]);
+        }
+      }
+    }
+  });
+
+  // ---- market: everyone's shares and average renewal rate changes (public information)
+  const market = { header: ['policy_year', 'company', 'policies', 'market_share', 'avg_rate_change'], rows: [] };
+  const mktChange = [];                          // other companies' combined average change, by year
+  for (let y = 0; y < t; y++) {
+    let tn = 0, to = 0;
+    for (let c = 1; c < 6; c++) { tn += g.rcNew[c][y]; to += g.rcOld[c][y]; }
+    mktChange[y] = to > 0 ? tn / to - 1 : null;
+    for (let c = 0; c < 6; c++) {
+      const rc = g.rcOld[c][y] > 0 ? g.rcNew[c][y] / g.rcOld[c][y] - 1 : null;
+      market.rows.push([BASE_YEAR + y, COMPANY_LABEL[c], g.pol[c][y], Math.round(g.pol[c][y] / g.N * 10000) / 10000, rc === null ? NA : Math.round(rc * 10000) / 10000]);
+    }
+  }
+
+  // ---- your past renewal offers
+  const offers = { header: ['uid', 'policy_year', 'previous_premium', 'renewal_premium', 'renewed', 'rate_change', 'market_rate_change'], rows: [] };
+  for (let y = 1; y < t; y++) {
+    const r = g.recOffer[y]; if (!r) continue;
+    const mc = mktChange[y] === null ? NA : Math.round(mktChange[y] * 10000) / 10000;
+    for (let k = 0; k < r.uid.length; k++) offers.rows.push([r.uid[k], BASE_YEAR + y, r2(r.prev_premium[k]), r2(r.offered[k]), r.renewed[k],
+      Math.round((r.offered[k] / r.prev_premium[k] - 1) * 10000) / 10000, mc]);
+  }
+
+  // ---- the book to price now
+  const bookT = { header: ['uid', 'effective_month', 'age', 'gender', 'product', 'prior_claims_3yr', 'tenure', 'previous_premium'],
+    rows: book.uid.map((u, k) => [u, book.eff_month[k] + 1, book.age[k], book.gender[k] === 0 ? 'M' : 'F', PRODUCT, book.acc_raw[k], book.tenure[k], r2(book.prev_premium[k])]) };
+
   const news = g.events.filter((e) => e.announced && e.round === book.round).map(eventAnnouncement);
-  return { policies, offers, claims, book: bookT,
+  return { policies, offers, claims, book: bookT, market,
     news: { header: ['message'], rows: (news.length ? news : ['No announcements this round.']).map((m) => [m]) },
     meta: { header: ['key', 'value'], rows: [['valuation_date', monthLabel(V)], ['pricing_year', BASE_YEAR + t], ['round', book.round]] } };
 }
